@@ -1,0 +1,97 @@
+{
+  "name": "meri-app-builder",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Universal Local Application Packaging Studio for Android and Windows",
+  "main": "dist-electron/main.mjs",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "build:electron": "node scripts/build-electron.mjs",
+    "electron:dev": "node scripts/electron-dev.mjs",
+    "electron:rebuild": "electron-builder install-app-deps",
+    "electron:build": "npm run build && npm run build:electron && electron-builder --win",
+    "clean": "node -e \"import('node:fs').then(fs=>{for(const d of ['dist','dist-electron','release'])fs.rmSync(d,{recursive:true,force:true})})\"",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/adm-zip": "^0.5.8",
+    "@types/archiver": "^8.0.0",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/multer": "^2.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "adm-zip": "^0.6.1",
+    "archiver": "^8.0.0",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "multer": "^2.5.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.25.0 || ^0.27.0 || ^0.28.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  },
+  "build": {
+    "appId": "com.meri.appbuilder",
+    "productName": "Meri App Builder",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json",
+      "!node_modules/**/*.map",
+      "!node_modules/.vite"
+    ],
+    "asarUnpack": [
+      "**/node_modules/better-sqlite3/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Meri-App-Builder-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Meri-App-Builder-Portable-${version}-${arch}.${ext}"
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "NUHA APP BUILDER",
+  "description": "Universal Local Application Packaging Studio for converting compatible web source code into installable Android, Windows, iOS, and macOS applications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
