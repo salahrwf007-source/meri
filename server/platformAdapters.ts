@@ -13,6 +13,10 @@ import type {
   ProjectRecord,
   WindowsPlatformConfig,
 } from '../src/shared/types.ts';
+import {
+  DEFAULT_ANDROID_PERMISSIONS,
+  resolveEffectiveAndroidPermissions,
+} from '../src/shared/androidPermissions.ts';
 import { getSettings } from './db.ts';
 import {
   detectJavaMajorVersionSync,
@@ -165,8 +169,32 @@ function detectProjectIdentity(project: ProjectRecord): {
     }
   }
 
+  // 5b. app.json (Expo / PWA metadata if present)
+  const appJsonPath = path.join(root, 'app.json');
+  if (fs.existsSync(appJsonPath)) {
+    try {
+      const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf8')) as {
+        name?: string;
+        displayName?: string;
+        expo?: {
+          name?: string;
+          android?: { package?: string };
+          ios?: { bundleIdentifier?: string };
+        };
+      };
+      trySetAndroidId(appJson.expo?.android?.package);
+      trySetAndroidId(appJson.expo?.ios?.bundleIdentifier);
+      trySetName(appJson.expo?.name);
+      trySetName(appJson.displayName);
+      trySetName(appJson.name);
+    } catch {
+      // ignore
+    }
+  }
+
   // 6. package.json explicit IDs or scoped / reverse-domain name
   const pkgPath = path.join(root, 'package.json');
+  let scopedFallbackAndroidId: string | null = null;
   if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
@@ -208,7 +236,7 @@ function detectProjectIdentity(project: ProjectRecord): {
             const safeScope = /^[a-z]/.test(scopeSeg) ? scopeSeg : `org${scopeSeg}`;
             const safePkg = /^[a-z]/.test(pkgSeg) ? pkgSeg : `app${pkgSeg}`;
             const scopedId = `com.${safeScope}.${safePkg}`;
-            trySetAndroidId(scopedId);
+            scopedFallbackAndroidId = scopedId;
             trySetDesktopId(`${scopedId}.desktop`);
           }
         }
@@ -220,6 +248,18 @@ function detectProjectIdentity(project: ProjectRecord): {
     } catch {
       // ignore
     }
+  }
+
+  // 7. google-services.json package_name if project has not declared an explicit Android ID yet
+  if (!androidAppId) {
+    const gsStatus = resolveGoogleServicesJson(project);
+    if (gsStatus.found && gsStatus.primaryPackageName) {
+      trySetAndroidId(gsStatus.primaryPackageName);
+    }
+  }
+
+  if (!androidAppId && scopedFallbackAndroidId) {
+    trySetAndroidId(scopedFallbackAndroidId);
   }
 
   return { androidAppId, desktopAppId, appName };
@@ -252,6 +292,8 @@ export function getDefaultPlatformConfig(
       hasKeystore: false,
       enableFirebase: false,
       googleServicesPath: '',
+      permissions: [...DEFAULT_ANDROID_PERMISSIONS],
+      customPermissions: '',
     };
   }
 
@@ -477,15 +519,1141 @@ function escapeXmlText(value: string): string {
     .replaceAll("'", '&apos;');
 }
 
-export function prepareAndroidFiles(
+export type AndroidBackButtonHandlerStatus =
+  | 'injected'
+  | 'already-configured'
+  | 'preserved-custom'
+  | 'not-applicable';
+
+export interface CopiedNotificationSoundInfo {
+  sourceRelPath: string;
+  targetFileName: string;
+  targetPath: string;
+  changed: boolean;
+}
+
+export interface PrepareAndroidFilesReport {
+  files: string[];
+  configuredPermissions: string[];
+  injectedPermissions: string[];
+  removedPermissions: string[];
+  manifestExists: boolean;
+  backButtonHandlerStatus: AndroidBackButtonHandlerStatus;
+  mainActivityPath: string | null;
+  copiedNotificationSounds: CopiedNotificationSoundInfo[];
+  firebaseApplied: boolean;
+  firebaseGoogleServicesSource: string | null;
+  vibrationDetected: boolean;
+  vibrationReasons: string[];
+  vibrationBridgeStatus: AndroidBackButtonHandlerStatus;
+  vibrationShimInjected: boolean;
+}
+
+export function injectAndroidPermissionsIntoManifest(
+  manifestXml: string,
+  permissions: string[]
+): {
+  manifest: string;
+  injectedPermissions: string[];
+  removedPermissions: string[];
+} {
+  const selectedSet = new Set(permissions);
+  const removedPermissions: string[] = [];
+
+  // Remove previously Meri-managed permission tags that the user unchecked
+  let workingManifest = manifestXml.replace(
+    /^[ \t]*<uses-permission\b[^>]*\bandroid:name\s*=\s*["']([^"']+)["'][^>]*>\s*<!--\s*meri-permission\s*-->\r?\n?/gim,
+    (fullLine, permName: string) => {
+      const cleanName = permName.trim();
+      if (selectedSet.has(cleanName)) {
+        return fullLine;
+      }
+      removedPermissions.push(cleanName);
+      return '';
+    }
+  );
+
+  const existing = new Set<string>();
+  const permRegex = /<uses-permission\b[^>]*\bandroid:name\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  for (const match of workingManifest.matchAll(permRegex)) {
+    const permName = match[1]?.trim();
+    if (permName) {
+      existing.add(permName);
+    }
+  }
+
+  const injectedPermissions: string[] = [];
+  for (const perm of permissions) {
+    if (!existing.has(perm)) {
+      existing.add(perm);
+      injectedPermissions.push(perm);
+    }
+  }
+
+  if (injectedPermissions.length === 0) {
+    return { manifest: workingManifest, injectedPermissions: [], removedPermissions };
+  }
+
+  const newTags = injectedPermissions
+    .map((perm) => `    <uses-permission android:name="${escapeXmlText(perm)}" /> <!-- meri-permission -->`)
+    .join('\n');
+
+  const closingIdx = workingManifest.lastIndexOf('</manifest>');
+  if (closingIdx === -1) {
+    return { manifest: workingManifest, injectedPermissions: [], removedPermissions };
+  }
+
+  const before = workingManifest.slice(0, closingIdx).replace(/[ \t]*$/, '');
+  const needsNewline = !before.endsWith('\n');
+  const updatedManifest = `${before}${needsNewline ? '\n' : ''}${newTags}\n${workingManifest.slice(closingIdx)}`;
+
+  return {
+    manifest: updatedManifest,
+    injectedPermissions,
+    removedPermissions,
+  };
+}
+
+const SUPPORTED_NOTIFICATION_SOUND_EXTS = new Set(['.wav', '.mp3', '.ogg']);
+
+export function normalizeAndroidRawResourceName(
+  originalFileName: string
+): { baseName: string; ext: string; targetFileName: string } | null {
+  const rawExt = path.extname(originalFileName).toLowerCase();
+  if (!SUPPORTED_NOTIFICATION_SOUND_EXTS.has(rawExt)) {
+    return null;
+  }
+
+  const rawBase = path.basename(originalFileName, path.extname(originalFileName));
+  let base = rawBase
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  if (!base) {
+    base = 'notification_sound';
+  }
+  if (/^[0-9]/.test(base)) {
+    base = `snd_${base}`;
+  }
+
+  return {
+    baseName: base,
+    ext: rawExt,
+    targetFileName: `${base}${rawExt}`,
+  };
+}
+
+export function syncAndroidNotificationSounds(
+  projectSourcePath: string,
+  workspaceRoot: string
+): CopiedNotificationSoundInfo[] {
+  const androidDir = path.join(workspaceRoot, 'android');
+  if (!fs.existsSync(androidDir)) {
+    return [];
+  }
+
+  const roots = [path.resolve(projectSourcePath)];
+  if (path.resolve(workspaceRoot) !== roots[0]) {
+    roots.push(path.resolve(workspaceRoot));
+  }
+
+  const collected: Array<{ absPath: string; relPath: string; fileName: string }> = [];
+  const seenRelPaths = new Set<string>();
+
+  const collectFromDir = (rootDir: string, dirPath: string, recursive: boolean) => {
+    if (!fs.existsSync(dirPath)) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(dirPath);
+    } catch {
+      return;
+    }
+    if (!stat.isDirectory()) return;
+
+    const entries = fs
+      .readdirSync(dirPath, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (recursive) {
+          collectFromDir(rootDir, fullPath, true);
+        }
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!SUPPORTED_NOTIFICATION_SOUND_EXTS.has(ext)) continue;
+        const relPath = path.relative(rootDir, fullPath).replaceAll('\\', '/');
+        if (!seenRelPaths.has(relPath)) {
+          seenRelPaths.add(relPath);
+          collected.push({
+            absPath: fullPath,
+            relPath,
+            fileName: entry.name,
+          });
+        }
+      }
+    }
+  };
+
+  for (const rootDir of roots) {
+    collectFromDir(rootDir, path.join(rootDir, 'public', 'sounds'), true);
+    collectFromDir(rootDir, path.join(rootDir, 'public', 'raw'), true);
+    collectFromDir(rootDir, path.join(rootDir, 'public'), false);
+  }
+
+  const rawDestDir = path.join(androidDir, 'app', 'src', 'main', 'res', 'raw');
+  const statePath = path.join(androidDir, '.meri-raw-sounds.json');
+  let prevManagedFiles: string[] = [];
+  if (fs.existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        prevManagedFiles = parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      prevManagedFiles = [];
+    }
+  }
+
+  if (collected.length === 0) {
+    if (prevManagedFiles.length > 0 && fs.existsSync(rawDestDir)) {
+      for (const oldName of prevManagedFiles) {
+        const oldPath = path.join(rawDestDir, path.basename(oldName));
+        if (fs.existsSync(oldPath)) {
+          fs.rmSync(oldPath, { force: true });
+        }
+      }
+    }
+    if (fs.existsSync(statePath)) {
+      fs.rmSync(statePath, { force: true });
+    }
+    return [];
+  }
+
+  fs.mkdirSync(rawDestDir, { recursive: true });
+  const usedBaseNames = new Set<string>();
+  const currentManagedFiles: string[] = [];
+  const results: CopiedNotificationSoundInfo[] = [];
+
+  for (const item of collected) {
+    const normalized = normalizeAndroidRawResourceName(item.fileName);
+    if (!normalized) continue;
+
+    let finalBase = normalized.baseName;
+    let suffix = 2;
+    while (usedBaseNames.has(finalBase)) {
+      finalBase = `${normalized.baseName}_${suffix}`;
+      suffix += 1;
+    }
+    usedBaseNames.add(finalBase);
+
+    const targetFileName = `${finalBase}${normalized.ext}`;
+    const targetPath = path.join(rawDestDir, targetFileName);
+    currentManagedFiles.push(targetFileName);
+
+    let changed = true;
+    if (fs.existsSync(targetPath)) {
+      try {
+        const srcBuf = fs.readFileSync(item.absPath);
+        const dstBuf = fs.readFileSync(targetPath);
+        changed = !srcBuf.equals(dstBuf);
+      } catch {
+        changed = true;
+      }
+    }
+    if (changed) {
+      fs.copyFileSync(item.absPath, targetPath);
+    }
+
+    results.push({
+      sourceRelPath: item.relPath,
+      targetFileName,
+      targetPath,
+      changed,
+    });
+  }
+
+  // Clean up previously Meri-managed raw sound files no longer present in source
+  const activeSet = new Set(currentManagedFiles);
+  for (const oldName of prevManagedFiles) {
+    const cleanOld = path.basename(oldName);
+    if (!activeSet.has(cleanOld)) {
+      const stalePath = path.join(rawDestDir, cleanOld);
+      if (fs.existsSync(stalePath)) {
+        fs.rmSync(stalePath, { force: true });
+      }
+    }
+  }
+  fs.writeFileSync(statePath, JSON.stringify(currentManagedFiles, null, 2), 'utf8');
+
+  return results;
+}
+
+const MERI_BACK_BUTTON_MARKER = '// meri-back-button';
+
+// Single-line WebView script dispatched on hardware back press:
+// 1. Notifies cancelable DOM listeners ('backbutton' / 'meri:backbutton')
+// 2. Closes topmost open modal/dialog/drawer if visible
+// 3. Otherwise returns 'unhandled' so MainActivity inspects webView.canGoBack() before exiting
+const MERI_BACK_BUTTON_JS =
+  "(function(){try{var e1=new CustomEvent('backbutton',{cancelable:true});document.dispatchEvent(e1);var e2=new CustomEvent('meri:backbutton',{cancelable:true});window.dispatchEvent(e2);if(e1.defaultPrevented||e2.defaultPrevented){return 'handled';}var els=document.querySelectorAll('dialog[open],[role=\\\"dialog\\\"],[role=\\\"alertdialog\\\"],[aria-modal=\\\"true\\\"],.modal.show');var top=null;for(var i=0;i<els.length;i++){var el=els[i];var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')continue;var r=el.getBoundingClientRect();if(r.width>0&&r.height>0){top=el;}}if(top){var ev=new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true});(document.activeElement&&top.contains(document.activeElement)?document.activeElement:top).dispatchEvent(ev);document.dispatchEvent(ev);if(top.tagName==='DIALOG'&&typeof top.close==='function'){top.close();}else{setTimeout(function(){if(!top.isConnected)return;var r2=top.getBoundingClientRect();if(r2.width<=0||r2.height<=0)return;var btn=top.querySelector('button[aria-label*=\\\"Close\\\"],button[aria-label*=\\\"close\\\"],button[aria-label*=\\\"Tutup\\\"],button[aria-label*=\\\"tutup\\\"],[data-dismiss=\\\"modal\\\"],[data-bs-dismiss=\\\"modal\\\"],[data-close]');if(btn&&typeof btn.click==='function'){btn.click();}},40);}return 'handled';}}catch(err){}return 'unhandled';})()";
+
+function findMainActivityFile(workspaceRoot: string): string | null {
+  const searchRoots = [
+    path.join(workspaceRoot, 'android', 'app', 'src', 'main', 'java'),
+    path.join(workspaceRoot, 'android', 'app', 'src', 'main', 'kotlin'),
+  ];
+
+  const walk = (dir: string): string | null => {
+    if (!fs.existsSync(dir)) return null;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const nested = walk(fullPath);
+        if (nested) return nested;
+      } else if (entry.isFile() && (entry.name === 'MainActivity.java' || entry.name === 'MainActivity.kt')) {
+        return fullPath;
+      }
+    }
+    return null;
+  };
+
+  for (const root of searchRoots) {
+    const found = walk(root);
+    if (found) return found;
+  }
+  return null;
+}
+
+function addMissingImports(
+  source: string,
+  requiredImports: string[],
+  semicolon: boolean
+): string {
+  const missing = requiredImports.filter((imp) => {
+    const escaped = imp.replaceAll('.', '\\.');
+    const regex = new RegExp(`^\\s*import\\s+${escaped}\\s*;?\\s*$`, 'm');
+    return !regex.test(source);
+  });
+  if (missing.length === 0) return source;
+
+  const importBlock = missing.map((imp) => `import ${imp}${semicolon ? ';' : ''}`).join('\n');
+  const existingImportMatches = [...source.matchAll(/^[ \t]*import\s+[^\r\n]+$/gm)];
+  if (existingImportMatches.length > 0) {
+    const last = existingImportMatches[existingImportMatches.length - 1];
+    const insertAt = (last.index ?? 0) + last[0].length;
+    return `${source.slice(0, insertAt)}\n${importBlock}${source.slice(insertAt)}`;
+  }
+
+  const pkgMatch = source.match(/^[ \t]*package\s+[^\r\n]+$/m);
+  if (pkgMatch && pkgMatch.index !== undefined) {
+    const insertAt = pkgMatch.index + pkgMatch[0].length;
+    return `${source.slice(0, insertAt)}\n\n${importBlock}${source.slice(insertAt)}`;
+  }
+
+  return `${importBlock}\n\n${source}`;
+}
+
+export function patchMainActivityJava(source: string): {
+  content: string;
+  status: Exclude<AndroidBackButtonHandlerStatus, 'not-applicable'>;
+} {
+  if (source.includes(MERI_BACK_BUTTON_MARKER)) {
+    return { content: source, status: 'already-configured' };
+  }
+  if (
+    /\bOnBackPressedCallback\b/.test(source) ||
+    /\bonBackPressed\s*\(/.test(source) ||
+    /\bgetOnBackPressedDispatcher\b/.test(source)
+  ) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  let updated = addMissingImports(
+    source,
+    [
+      'android.os.Bundle',
+      'android.webkit.ValueCallback',
+      'android.webkit.WebView',
+      'androidx.activity.OnBackPressedCallback',
+      'com.getcapacitor.Bridge',
+      'com.getcapacitor.Plugin',
+      'com.getcapacitor.PluginHandle',
+      'java.lang.reflect.Method',
+    ],
+    true
+  );
+
+  // Expand empty single-line class body `{}` into multiline so methods insert cleanly
+  updated = updated.replace(
+    /(class\s+\w+[^{]*)\{\s*\}/,
+    '$1{\n}'
+  );
+
+  const hasOnCreate = /\bvoid\s+onCreate\s*\(\s*Bundle\b/.test(updated);
+  if (hasOnCreate) {
+    if (/super\.onCreate\([^)]*\)\s*;/.test(updated)) {
+      updated = updated.replace(
+        /(super\.onCreate\([^)]*\)\s*;)/,
+        `$1\n        setupMeriBackButtonHandler(); ${MERI_BACK_BUTTON_MARKER}`
+      );
+    } else {
+      updated = updated.replace(
+        /(\bvoid\s+onCreate\s*\(\s*Bundle\b[^{]*\{)/,
+        `$1\n        setupMeriBackButtonHandler(); ${MERI_BACK_BUTTON_MARKER}`
+      );
+    }
+  }
+
+  const onCreateSnippet = hasOnCreate
+    ? ''
+    : `    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setupMeriBackButtonHandler(); ${MERI_BACK_BUTTON_MARKER}
+    }
+
+`;
+
+  const helperMethods = `${onCreateSnippet}    private boolean hasCapacitorAppBackListener(Bridge bridge) {
+        if (bridge == null) {
+            return false;
+        }
+        try {
+            PluginHandle appPlugin = bridge.getPlugin("App");
+            if (appPlugin == null) {
+                return false;
+            }
+            Plugin instance = appPlugin.getInstance();
+            if (instance == null) {
+                return false;
+            }
+            Method hasListenersMethod = Plugin.class.getDeclaredMethod("hasListeners", String.class);
+            hasListenersMethod.setAccessible(true);
+            Object result = hasListenersMethod.invoke(instance, "backButton");
+            return Boolean.TRUE.equals(result);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void setupMeriBackButtonHandler() { ${MERI_BACK_BUTTON_MARKER}
+        final OnBackPressedCallback callback = new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                final OnBackPressedCallback self = this;
+                Bridge bridge = getBridge();
+                if (hasCapacitorAppBackListener(bridge)) {
+                    self.setEnabled(false);
+                    try {
+                        getOnBackPressedDispatcher().onBackPressed();
+                    } finally {
+                        self.setEnabled(true);
+                    }
+                    return;
+                }
+                final WebView webView = bridge != null ? bridge.getWebView() : null;
+                if (webView == null) {
+                    self.setEnabled(false);
+                    try {
+                        getOnBackPressedDispatcher().onBackPressed();
+                    } finally {
+                        self.setEnabled(true);
+                    }
+                    return;
+                }
+                String script = "${MERI_BACK_BUTTON_JS}";
+                webView.evaluateJavascript(script, new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if ("\\"handled\\"".equals(value)) {
+                            return;
+                        }
+                        if (webView.canGoBack()) {
+                            webView.goBack();
+                            return;
+                        }
+                        self.setEnabled(false);
+                        try {
+                            getOnBackPressedDispatcher().onBackPressed();
+                        } finally {
+                            self.setEnabled(true);
+                        }
+                    }
+                });
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, callback);
+    }
+`;
+
+  const lastBraceIdx = updated.lastIndexOf('}');
+  if (lastBraceIdx === -1) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  const beforeClosing = updated.slice(0, lastBraceIdx).replace(/[ \t]*$/, '');
+  const prefixNewline = beforeClosing.endsWith('\n') ? '' : '\n';
+  updated = `${beforeClosing}${prefixNewline}\n${helperMethods}${updated.slice(lastBraceIdx)}`;
+  return { content: updated, status: 'injected' };
+}
+
+export function patchMainActivityKotlin(source: string): {
+  content: string;
+  status: Exclude<AndroidBackButtonHandlerStatus, 'not-applicable'>;
+} {
+  if (source.includes(MERI_BACK_BUTTON_MARKER)) {
+    return { content: source, status: 'already-configured' };
+  }
+  if (
+    /\bOnBackPressedCallback\b/.test(source) ||
+    /\bonBackPressed\s*\(/.test(source) ||
+    /\bonBackPressedDispatcher\b/.test(source) ||
+    /\bgetOnBackPressedDispatcher\b/.test(source)
+  ) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  let updated = addMissingImports(
+    source,
+    [
+      'android.os.Bundle',
+      'android.webkit.ValueCallback',
+      'android.webkit.WebView',
+      'androidx.activity.OnBackPressedCallback',
+      'com.getcapacitor.Bridge',
+      'com.getcapacitor.Plugin',
+      'com.getcapacitor.PluginHandle',
+      'java.lang.reflect.Method',
+    ],
+    false
+  );
+
+  // Expand `class MainActivity : BridgeActivity()` without body braces
+  if (/class\s+\w+\s*:[^{\r\n]*\(\s*\)\s*(?:\r?\n|$)/.test(updated)) {
+    updated = updated.replace(
+      /(class\s+\w+\s*:[^{\r\n]*\(\s*\))[ \t]*(?=\r?\n|$)/,
+      '$1 {\n}'
+    );
+  } else {
+    updated = updated.replace(/(class\s+\w+[^{]*)\{\s*\}/, '$1{\n}');
+  }
+
+  const hasOnCreate = /\bfun\s+onCreate\s*\(\s*\w+\s*:\s*Bundle\b/.test(updated);
+  if (hasOnCreate) {
+    if (/super\.onCreate\([^)]*\)/.test(updated)) {
+      updated = updated.replace(
+        /(super\.onCreate\([^)]*\)[ \t]*;?)/,
+        `$1\n        setupMeriBackButtonHandler() ${MERI_BACK_BUTTON_MARKER}`
+      );
+    } else {
+      updated = updated.replace(
+        /(\bfun\s+onCreate\s*\([^)]*\)[^{]*\{)/,
+        `$1\n        setupMeriBackButtonHandler() ${MERI_BACK_BUTTON_MARKER}`
+      );
+    }
+  }
+
+  const onCreateSnippet = hasOnCreate
+    ? ''
+    : `    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setupMeriBackButtonHandler() ${MERI_BACK_BUTTON_MARKER}
+    }
+
+`;
+
+  const helperMethods = `${onCreateSnippet}    private fun hasCapacitorAppBackListener(bridge: Bridge?): Boolean {
+        if (bridge == null) {
+            return false
+        }
+        return try {
+            val appPlugin: PluginHandle = bridge.getPlugin("App") ?: return false
+            val instance: Plugin = appPlugin.instance ?: return false
+            val hasListenersMethod: Method = Plugin::class.java.getDeclaredMethod("hasListeners", String::class.java)
+            hasListenersMethod.isAccessible = true
+            java.lang.Boolean.TRUE == hasListenersMethod.invoke(instance, "backButton")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun setupMeriBackButtonHandler() { ${MERI_BACK_BUTTON_MARKER}
+        val callback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val currentBridge = getBridge()
+                if (hasCapacitorAppBackListener(currentBridge)) {
+                    isEnabled = false
+                    try {
+                        onBackPressedDispatcher.onBackPressed()
+                    } finally {
+                        isEnabled = true
+                    }
+                    return
+                }
+                val webView: WebView? = currentBridge?.webView
+                if (webView == null) {
+                    isEnabled = false
+                    try {
+                        onBackPressedDispatcher.onBackPressed()
+                    } finally {
+                        isEnabled = true
+                    }
+                    return
+                }
+                val script = "${MERI_BACK_BUTTON_JS}"
+                webView.evaluateJavascript(script, ValueCallback { value ->
+                    if (isFinishing || isDestroyed) {
+                        return@ValueCallback
+                    }
+                    if ("\\"handled\\"" == value) {
+                        return@ValueCallback
+                    }
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                        return@ValueCallback
+                    }
+                    isEnabled = false
+                    try {
+                        onBackPressedDispatcher.onBackPressed()
+                    } finally {
+                        isEnabled = true
+                    }
+                })
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, callback)
+    }
+`;
+
+  const lastBraceIdx = updated.lastIndexOf('}');
+  if (lastBraceIdx === -1) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  const beforeClosing = updated.slice(0, lastBraceIdx).replace(/[ \t]*$/, '');
+  const prefixNewline = beforeClosing.endsWith('\n') ? '' : '\n';
+  updated = `${beforeClosing}${prefixNewline}\n${helperMethods}${updated.slice(lastBraceIdx)}`;
+  return { content: updated, status: 'injected' };
+}
+
+export function ensureAndroidBackButtonHandling(workspaceRoot: string): {
+  status: AndroidBackButtonHandlerStatus;
+  mainActivityPath: string | null;
+} {
+  const mainActivityPath = findMainActivityFile(workspaceRoot);
+  if (!mainActivityPath) {
+    return { status: 'not-applicable', mainActivityPath: null };
+  }
+
+  const original = fs.readFileSync(mainActivityPath, 'utf8');
+  const result = mainActivityPath.endsWith('.kt')
+    ? patchMainActivityKotlin(original)
+    : patchMainActivityJava(original);
+
+  if (result.status === 'injected' && result.content !== original) {
+    fs.writeFileSync(mainActivityPath, result.content, 'utf8');
+  }
+
+  return {
+    status: result.status,
+    mainActivityPath,
+  };
+}
+
+const MERI_VIBRATION_MARKER = '// meri-vibration-bridge';
+const MERI_VIBRATION_SHIM_MARKER = '<!-- meri-vibration-shim -->';
+const MERI_VIBRATION_HTML_SHIM =
+  `${MERI_VIBRATION_SHIM_MARKER}<script>(function(){try{var orig=typeof navigator!=='undefined'&&typeof navigator.vibrate==='function'?navigator.vibrate.bind(navigator):null;var shim=function(pattern){try{var bridge=window.MeriNativeVibrate;if(bridge){if(pattern===0||(Array.isArray(pattern)&&pattern.length===0)){if(typeof bridge.cancel==='function')bridge.cancel();return true;}var list=Array.isArray(pattern)?pattern:[pattern];var cleaned=[];for(var i=0;i<list.length;i++){var n=Number(list[i]);if(isFinite(n)){cleaned.push(Math.max(0,Math.min(30000,Math.round(n))));}}if(cleaned.length>0&&typeof bridge.vibratePattern==='function'){if(bridge.vibratePattern(cleaned.join(',')))return true;}}}catch(e){}return orig?orig(pattern):false;};if(typeof navigator!=='undefined'){try{Object.defineProperty(navigator,'vibrate',{configurable:true,writable:true,value:shim});}catch(e){navigator.vibrate=shim;}}}catch(err){}})();</script>`;
+
+export function detectProjectVibrationUsage(
+  projectSourcePath: string,
+  workspaceRoot: string,
+  webDir: string
+): { detected: boolean; reasons: string[] } {
+  const reasons = new Set<string>();
+  const scanExts = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.html']);
+  const skipDirs = new Set([
+    'node_modules',
+    '.git',
+    'android',
+    'ios',
+    '.gradle',
+    '.next',
+    'meri-output',
+    'dist-electron',
+    '.meri-studio',
+  ]);
+
+  const checkPkgDeps = (dir: string) => {
+    const pkgPath = path.join(dir, 'package.json');
+    if (!fs.existsSync(pkgPath)) return;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const all = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      if (all['@capacitor/haptics'] || all['capacitor-haptics']) {
+        reasons.add('@capacitor/haptics');
+      }
+      if (all['@capacitor/local-notifications']) {
+        reasons.add('@capacitor/local-notifications');
+      }
+      if (all['@capacitor/push-notifications']) {
+        reasons.add('@capacitor/push-notifications');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  checkPkgDeps(projectSourcePath);
+  if (path.resolve(workspaceRoot) !== path.resolve(projectSourcePath)) {
+    checkPkgDeps(workspaceRoot);
+  }
+
+  const testContent = (content: string) => {
+    if (/\bnavigator(?:\?\.)?\.vibrate\b|\bnavigator(?:\?\.)?\[['"]vibrate['"]\]|\bwebkitVibrate\b/.test(content)) {
+      reasons.add('navigator.vibrate');
+    }
+    if (/@capacitor\/haptics\b|\bHaptics\.(?:impact|notification|vibrate|selectionStart|selectionChanged)\b/.test(content)) {
+      reasons.add('Capacitor Haptics');
+    }
+    if (/\bvibrate\s*:\s*(?:\[|true\b|!0\b)|\benableVibration\s*:\s*(?:true\b|!0\b)/.test(content)) {
+      reasons.add('notification vibration pattern');
+    }
+    if (/android\.permission\.VIBRATE/.test(content)) {
+      reasons.add('android.permission.VIBRATE');
+    }
+  };
+
+  const scanRoot = (rootDir: string, maxFiles: number) => {
+    if (!fs.existsSync(rootDir)) return;
+    let scanned = 0;
+    const walk = (dir: string, depth: number) => {
+      if (depth > 8 || scanned >= maxFiles || reasons.size >= 3) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (scanned >= maxFiles || reasons.size >= 3) return;
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!skipDirs.has(entry.name)) {
+            walk(full, depth + 1);
+          }
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!scanExts.has(ext)) continue;
+          try {
+            const st = fs.statSync(full);
+            if (st.size === 0 || st.size > 4 * 1024 * 1024) continue;
+            scanned += 1;
+            const content = fs.readFileSync(full, 'utf8');
+            testContent(content);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    walk(rootDir, 0);
+  };
+
+  scanRoot(projectSourcePath, 500);
+  if (reasons.size < 3 && webDir) {
+    const cleanWebDir = webDir === '.' || webDir === './' ? '' : webDir;
+    if (cleanWebDir) {
+      scanRoot(path.join(workspaceRoot, cleanWebDir), 250);
+    }
+  }
+
+  return {
+    detected: reasons.size > 0,
+    reasons: Array.from(reasons),
+  };
+}
+
+export function patchMainActivityVibrationJava(source: string): {
+  content: string;
+  status: Exclude<AndroidBackButtonHandlerStatus, 'not-applicable'>;
+} {
+  if (source.includes(MERI_VIBRATION_MARKER)) {
+    return { content: source, status: 'already-configured' };
+  }
+  if (/\bMeriNativeVibrate\b/.test(source) || /\bvibratePattern\s*\(/.test(source)) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  let updated = addMissingImports(
+    source,
+    [
+      'android.content.Context',
+      'android.os.Build',
+      'android.os.Bundle',
+      'android.os.VibrationEffect',
+      'android.os.Vibrator',
+      'android.webkit.JavascriptInterface',
+      'android.webkit.WebView',
+      'com.getcapacitor.Bridge',
+    ],
+    true
+  );
+
+  updated = updated.replace(/(class\s+\w+[^{]*)\{\s*\}/, '$1{\n}');
+
+  const hasOnCreate = /\bvoid\s+onCreate\s*\(\s*Bundle\b/.test(updated);
+  if (hasOnCreate) {
+    if (/super\.onCreate\([^)]*\)\s*;/.test(updated)) {
+      updated = updated.replace(
+        /(super\.onCreate\([^)]*\)\s*;)/,
+        `$1\n        setupMeriVibrationBridge(); ${MERI_VIBRATION_MARKER}`
+      );
+    } else {
+      updated = updated.replace(
+        /(\bvoid\s+onCreate\s*\(\s*Bundle\b[^{]*\{)/,
+        `$1\n        setupMeriVibrationBridge(); ${MERI_VIBRATION_MARKER}`
+      );
+    }
+  }
+
+  const onCreateSnippet = hasOnCreate
+    ? ''
+    : `    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setupMeriVibrationBridge(); ${MERI_VIBRATION_MARKER}
+    }
+
+`;
+
+  const bridgeSnippet = `${onCreateSnippet}    private static final class MeriVibrationBridge {
+        private final Context appContext;
+
+        MeriVibrationBridge(Context appContext) {
+            this.appContext = appContext.getApplicationContext();
+        }
+
+        @JavascriptInterface
+        @SuppressWarnings("deprecation")
+        public boolean vibratePattern(String csv) {
+            try {
+                if (csv == null || csv.trim().isEmpty()) {
+                    return false;
+                }
+                String[] parts = csv.split(",");
+                long[] webDurations = new long[parts.length];
+                for (int i = 0; i < parts.length; i++) {
+                    long val = Long.parseLong(parts[i].trim());
+                    if (val < 0) val = 0;
+                    if (val > 30000) val = 30000;
+                    webDurations[i] = val;
+                }
+                Vibrator vibrator = (Vibrator) appContext.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator == null || !vibrator.hasVibrator()) {
+                    return false;
+                }
+                if (webDurations.length == 1) {
+                    long ms = webDurations[0];
+                    if (ms <= 0) {
+                        vibrator.cancel();
+                        return true;
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+                    } else {
+                        vibrator.vibrate(ms);
+                    }
+                    return true;
+                }
+                long[] androidTimings = new long[webDurations.length + 1];
+                androidTimings[0] = 0L;
+                for (int i = 0; i < webDurations.length; i++) {
+                    androidTimings[i + 1] = webDurations[i];
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(androidTimings, -1));
+                } else {
+                    vibrator.vibrate(androidTimings, -1);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        @SuppressWarnings("deprecation")
+        public void cancel() {
+            try {
+                Vibrator vibrator = (Vibrator) appContext.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator != null) {
+                    vibrator.cancel();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void setupMeriVibrationBridge() { ${MERI_VIBRATION_MARKER}
+        try {
+            Bridge bridge = getBridge();
+            WebView webView = bridge != null ? bridge.getWebView() : null;
+            if (webView != null) {
+                webView.addJavascriptInterface(new MeriVibrationBridge(this), "MeriNativeVibrate");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+`;
+
+  const lastBraceIdx = updated.lastIndexOf('}');
+  if (lastBraceIdx === -1) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  const beforeClosing = updated.slice(0, lastBraceIdx).replace(/[ \t]*$/, '');
+  const prefixNewline = beforeClosing.endsWith('\n') ? '' : '\n';
+  updated = `${beforeClosing}${prefixNewline}\n${bridgeSnippet}${updated.slice(lastBraceIdx)}`;
+  return { content: updated, status: 'injected' };
+}
+
+export function patchMainActivityVibrationKotlin(source: string): {
+  content: string;
+  status: Exclude<AndroidBackButtonHandlerStatus, 'not-applicable'>;
+} {
+  if (source.includes(MERI_VIBRATION_MARKER)) {
+    return { content: source, status: 'already-configured' };
+  }
+  if (/\bMeriNativeVibrate\b/.test(source) || /\bfun\s+vibratePattern\s*\(/.test(source)) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  let updated = addMissingImports(
+    source,
+    [
+      'android.content.Context',
+      'android.os.Build',
+      'android.os.Bundle',
+      'android.os.VibrationEffect',
+      'android.os.Vibrator',
+      'android.webkit.JavascriptInterface',
+      'android.webkit.WebView',
+      'com.getcapacitor.Bridge',
+    ],
+    false
+  );
+
+  if (/class\s+\w+\s*:[^{\r\n]*\(\s*\)\s*(?:\r?\n|$)/.test(updated)) {
+    updated = updated.replace(
+      /(class\s+\w+\s*:[^{\r\n]*\(\s*\))[ \t]*(?=\r?\n|$)/,
+      '$1 {\n}'
+    );
+  } else {
+    updated = updated.replace(/(class\s+\w+[^{]*)\{\s*\}/, '$1{\n}');
+  }
+
+  const hasOnCreate = /\bfun\s+onCreate\s*\(\s*\w+\s*:\s*Bundle\b/.test(updated);
+  if (hasOnCreate) {
+    if (/super\.onCreate\([^)]*\)/.test(updated)) {
+      updated = updated.replace(
+        /(super\.onCreate\([^)]*\)[ \t]*;?)/,
+        `$1\n        setupMeriVibrationBridge() ${MERI_VIBRATION_MARKER}`
+      );
+    } else {
+      updated = updated.replace(
+        /(\bfun\s+onCreate\s*\([^)]*\)[^{]*\{)/,
+        `$1\n        setupMeriVibrationBridge() ${MERI_VIBRATION_MARKER}`
+      );
+    }
+  }
+
+  const onCreateSnippet = hasOnCreate
+    ? ''
+    : `    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setupMeriVibrationBridge() ${MERI_VIBRATION_MARKER}
+    }
+
+`;
+
+  const bridgeSnippet = `${onCreateSnippet}    private class MeriVibrationBridge(context: Context) {
+        private val appContext: Context = context.applicationContext
+
+        @JavascriptInterface
+        @Suppress("DEPRECATION")
+        fun vibratePattern(csv: String?): Boolean {
+            return try {
+                if (csv == null || csv.trim().isEmpty()) {
+                    return false
+                }
+                val parts = csv.split(",")
+                val webDurations = LongArray(parts.size)
+                for (i in parts.indices) {
+                    var value = parts[i].trim().toLong()
+                    if (value < 0L) value = 0L
+                    if (value > 30000L) value = 30000L
+                    webDurations[i] = value
+                }
+                val vibrator = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (vibrator == null || !vibrator.hasVibrator()) {
+                    return false
+                }
+                if (webDurations.size == 1) {
+                    val ms = webDurations[0]
+                    if (ms <= 0L) {
+                        vibrator.cancel()
+                        return true
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+                    } else {
+                        vibrator.vibrate(ms)
+                    }
+                    return true
+                }
+                val androidTimings = LongArray(webDurations.size + 1)
+                androidTimings[0] = 0L
+                for (i in webDurations.indices) {
+                    androidTimings[i + 1] = webDurations[i]
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createWaveform(androidTimings, -1))
+                } else {
+                    vibrator.vibrate(androidTimings, -1)
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        @Suppress("DEPRECATION")
+        fun cancel() {
+            try {
+                val vibrator = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                vibrator?.cancel()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun setupMeriVibrationBridge() { ${MERI_VIBRATION_MARKER}
+        try {
+            val webView: WebView? = getBridge()?.webView
+            webView?.addJavascriptInterface(MeriVibrationBridge(this), "MeriNativeVibrate")
+        } catch (_: Throwable) {
+        }
+    }
+`;
+
+  const lastBraceIdx = updated.lastIndexOf('}');
+  if (lastBraceIdx === -1) {
+    return { content: source, status: 'preserved-custom' };
+  }
+
+  const beforeClosing = updated.slice(0, lastBraceIdx).replace(/[ \t]*$/, '');
+  const prefixNewline = beforeClosing.endsWith('\n') ? '' : '\n';
+  updated = `${beforeClosing}${prefixNewline}\n${bridgeSnippet}${updated.slice(lastBraceIdx)}`;
+  return { content: updated, status: 'injected' };
+}
+
+export function ensureAndroidVibrationBridge(workspaceRoot: string): {
+  status: AndroidBackButtonHandlerStatus;
+  mainActivityPath: string | null;
+} {
+  const mainActivityPath = findMainActivityFile(workspaceRoot);
+  if (!mainActivityPath) {
+    return { status: 'not-applicable', mainActivityPath: null };
+  }
+
+  const original = fs.readFileSync(mainActivityPath, 'utf8');
+  const result = mainActivityPath.endsWith('.kt')
+    ? patchMainActivityVibrationKotlin(original)
+    : patchMainActivityVibrationJava(original);
+
+  if (result.status === 'injected' && result.content !== original) {
+    fs.writeFileSync(mainActivityPath, result.content, 'utf8');
+  }
+
+  return {
+    status: result.status,
+    mainActivityPath,
+  };
+}
+
+export function injectVibrationWebViewShimIntoHtml(htmlPath: string): boolean {
+  if (!fs.existsSync(htmlPath) || !fs.statSync(htmlPath).isFile()) {
+    return false;
+  }
+  const orig = fs.readFileSync(htmlPath, 'utf8');
+  if (orig.includes(MERI_VIBRATION_SHIM_MARKER)) {
+    return false;
+  }
+
+  let updated = orig;
+  if (/<head(\s[^>]*)?>/i.test(updated)) {
+    updated = updated.replace(/<head(\s[^>]*)?>/i, `$&${MERI_VIBRATION_HTML_SHIM}`);
+  } else if (/<\/head>/i.test(updated)) {
+    updated = updated.replace(/<\/head>/i, `${MERI_VIBRATION_HTML_SHIM}$&`);
+  } else if (/<body(\s[^>]*)?>/i.test(updated)) {
+    updated = updated.replace(/<body(\s[^>]*)?>/i, `${MERI_VIBRATION_HTML_SHIM}$&`);
+  } else {
+    updated = `${MERI_VIBRATION_HTML_SHIM}${updated}`;
+  }
+
+  if (updated !== orig) {
+    fs.writeFileSync(htmlPath, updated, 'utf8');
+    return true;
+  }
+  return false;
+}
+
+export function prepareAndroidFilesWithReport(
   project: ProjectRecord,
   config: AndroidPlatformConfig,
   workspaceRoot = project.sourcePath
-): string[] {
+): PrepareAndroidFilesReport {
   const createdOrUpdated: string[] = [];
   const webDir = config.webDir || project.techInfo.detectedWebDir || 'dist';
   const settings = getSettings();
   const toolchain = resolveEffectiveAndroidToolchain(settings);
+  const manualPermissions = resolveEffectiveAndroidPermissions(
+    config.permissions,
+    config.customPermissions
+  );
+  const vibrationDetection = detectProjectVibrationUsage(project.sourcePath, workspaceRoot, webDir);
+  const configuredPermissions = [...manualPermissions];
+  if (vibrationDetection.detected && !configuredPermissions.includes('android.permission.VIBRATE')) {
+    configuredPermissions.push('android.permission.VIBRATE');
+  }
+
+  let injectedPermissions: string[] = [];
+  let removedPermissions: string[] = [];
+  let manifestExists = false;
+  let backButtonHandlerStatus: AndroidBackButtonHandlerStatus = 'not-applicable';
+  let mainActivityPath: string | null = null;
+  let copiedNotificationSounds: CopiedNotificationSoundInfo[] = [];
+  let firebaseApplied = false;
+  let firebaseGoogleServicesSource: string | null = null;
+  let vibrationBridgeStatus: AndroidBackButtonHandlerStatus = 'not-applicable';
+  let vibrationShimInjected = false;
 
   const capJsonPath = path.join(workspaceRoot, 'capacitor.config.json');
   const capJson = {
@@ -584,7 +1752,9 @@ export function prepareAndroidFiles(
     'AndroidManifest.xml'
   );
   if (fs.existsSync(manifestPath)) {
-    let manifest = fs.readFileSync(manifestPath, 'utf8');
+    manifestExists = true;
+    const originalManifest = fs.readFileSync(manifestPath, 'utf8');
+    let manifest = originalManifest;
     const orientationVal =
       config.orientation === 'landscape'
         ? 'sensorLandscape'
@@ -602,7 +1772,15 @@ export function prepareAndroidFiles(
         `<activity android:screenOrientation="${orientationVal}" `
       );
     }
-    fs.writeFileSync(manifestPath, manifest, 'utf8');
+
+    const permResult = injectAndroidPermissionsIntoManifest(manifest, configuredPermissions);
+    manifest = permResult.manifest;
+    injectedPermissions = permResult.injectedPermissions;
+    removedPermissions = permResult.removedPermissions;
+
+    if (manifest !== originalManifest) {
+      fs.writeFileSync(manifestPath, manifest, 'utf8');
+    }
     createdOrUpdated.push(manifestPath);
   }
 
@@ -661,6 +1839,7 @@ export function prepareAndroidFiles(
     const appBuildGradle = path.join(androidDir, 'app', 'build.gradle');
     const appBuildGradleKts = path.join(androidDir, 'app', 'build.gradle.kts');
     const targetGoogleServices = path.join(androidDir, 'app', 'google-services.json');
+    const firebaseMarkerPath = path.join(androidDir, '.meri-firebase-managed');
     const isIsolatedWorkspace = path.resolve(workspaceRoot) !== path.resolve(project.sourcePath);
 
     if (config.enableFirebase) {
@@ -669,28 +1848,43 @@ export function prepareAndroidFiles(
         fs.mkdirSync(path.dirname(targetGoogleServices), { recursive: true });
         if (path.resolve(gsStatus.resolvedPath) !== path.resolve(targetGoogleServices)) {
           fs.copyFileSync(gsStatus.resolvedPath, targetGoogleServices);
+          fs.writeFileSync(firebaseMarkerPath, gsStatus.resolvedPath, 'utf8');
         }
+        firebaseApplied = true;
+        firebaseGoogleServicesSource = gsStatus.resolvedPath;
         createdOrUpdated.push(targetGoogleServices);
 
         if (fs.existsSync(rootBuildGradle)) {
-          let rootContent = fs.readFileSync(rootBuildGradle, 'utf8');
-          if (!rootContent.includes('com.google.gms:google-services')) {
-            const replaced = rootContent.replace(
+          const rootContent = fs.readFileSync(rootBuildGradle, 'utf8');
+          if (!rootContent.includes('com.google.gms:google-services') && !rootContent.includes('com.google.gms.google-services')) {
+            let replaced = rootContent.replace(
               /(buildscript\s*\{[\s\S]*?dependencies\s*\{)/,
               `$1\n        classpath 'com.google.gms:google-services:4.4.2' // meri-firebase`
             );
+            if (replaced === rootContent && /\bplugins\s*\{/.test(rootContent)) {
+              replaced = rootContent.replace(
+                /(\bplugins\s*\{)/,
+                `$1\n    id 'com.google.gms.google-services' version '4.4.2' apply false // meri-firebase`
+              );
+            }
             if (replaced !== rootContent) {
               fs.writeFileSync(rootBuildGradle, replaced, 'utf8');
               createdOrUpdated.push(rootBuildGradle);
             }
           }
         } else if (fs.existsSync(rootBuildGradleKts)) {
-          let rootKts = fs.readFileSync(rootBuildGradleKts, 'utf8');
-          if (!rootKts.includes('com.google.gms:google-services')) {
-            const replaced = rootKts.replace(
+          const rootKts = fs.readFileSync(rootBuildGradleKts, 'utf8');
+          if (!rootKts.includes('com.google.gms:google-services') && !rootKts.includes('com.google.gms.google-services')) {
+            let replaced = rootKts.replace(
               /(buildscript\s*\{[\s\S]*?dependencies\s*\{)/,
               `$1\n        classpath("com.google.gms:google-services:4.4.2") // meri-firebase`
             );
+            if (replaced === rootKts && /\bplugins\s*\{/.test(rootKts)) {
+              replaced = rootKts.replace(
+                /(\bplugins\s*\{)/,
+                `$1\n    id("com.google.gms.google-services") version "4.4.2" apply false // meri-firebase`
+              );
+            }
             if (replaced !== rootKts) {
               fs.writeFileSync(rootBuildGradleKts, replaced, 'utf8');
               createdOrUpdated.push(rootBuildGradleKts);
@@ -716,8 +1910,11 @@ export function prepareAndroidFiles(
       }
     } else {
       // Standard Android build: never apply Firebase / Google Services when toggle is OFF
-      if (isIsolatedWorkspace && fs.existsSync(targetGoogleServices)) {
+      if ((isIsolatedWorkspace || fs.existsSync(firebaseMarkerPath)) && fs.existsSync(targetGoogleServices)) {
         fs.rmSync(targetGoogleServices, { force: true });
+      }
+      if (fs.existsSync(firebaseMarkerPath)) {
+        fs.rmSync(firebaseMarkerPath, { force: true });
       }
       for (const f of [rootBuildGradle, rootBuildGradleKts, appBuildGradle, appBuildGradleKts]) {
         if (fs.existsSync(f)) {
@@ -731,6 +1928,46 @@ export function prepareAndroidFiles(
         }
       }
     }
+
+    // Universal custom notification sound sync (public/sounds/, public/raw/, public/ -> android/app/src/main/res/raw/)
+    copiedNotificationSounds = syncAndroidNotificationSounds(project.sourcePath, workspaceRoot);
+    for (const sound of copiedNotificationSounds) {
+      createdOrUpdated.push(sound.targetPath);
+    }
+
+    const backButtonResult = ensureAndroidBackButtonHandling(workspaceRoot);
+    backButtonHandlerStatus = backButtonResult.status;
+    mainActivityPath = backButtonResult.mainActivityPath;
+    if (backButtonResult.status === 'injected' && backButtonResult.mainActivityPath) {
+      createdOrUpdated.push(backButtonResult.mainActivityPath);
+    }
+
+    if (vibrationDetection.detected) {
+      const vibBridgeResult = ensureAndroidVibrationBridge(workspaceRoot);
+      vibrationBridgeStatus = vibBridgeResult.status;
+      if (vibBridgeResult.status === 'injected' && vibBridgeResult.mainActivityPath) {
+        createdOrUpdated.push(vibBridgeResult.mainActivityPath);
+      }
+
+      const webIndexHtml = path.join(workspaceRoot, webDir, 'index.html');
+      const capPublicIndexHtml = path.join(
+        androidDir,
+        'app',
+        'src',
+        'main',
+        'assets',
+        'public',
+        'index.html'
+      );
+      if (injectVibrationWebViewShimIntoHtml(webIndexHtml)) {
+        vibrationShimInjected = true;
+        createdOrUpdated.push(webIndexHtml);
+      }
+      if (injectVibrationWebViewShimIntoHtml(capPublicIndexHtml)) {
+        vibrationShimInjected = true;
+        createdOrUpdated.push(capPublicIndexHtml);
+      }
+    }
   }
 
   // Never create a keystore automatically if an existing path is expected and missing
@@ -738,7 +1975,30 @@ export function prepareAndroidFiles(
     throw new Error(`Configured Android keystore file was not found: ${config.keystorePath}`);
   }
 
-  return createdOrUpdated;
+  return {
+    files: createdOrUpdated,
+    configuredPermissions,
+    injectedPermissions,
+    removedPermissions,
+    manifestExists,
+    backButtonHandlerStatus,
+    mainActivityPath,
+    copiedNotificationSounds,
+    firebaseApplied,
+    firebaseGoogleServicesSource,
+    vibrationDetected: vibrationDetection.detected,
+    vibrationReasons: vibrationDetection.reasons,
+    vibrationBridgeStatus,
+    vibrationShimInjected,
+  };
+}
+
+export function prepareAndroidFiles(
+  project: ProjectRecord,
+  config: AndroidPlatformConfig,
+  workspaceRoot = project.sourcePath
+): string[] {
+  return prepareAndroidFilesWithReport(project, config, workspaceRoot).files;
 }
 
 export function prepareAppleFiles(

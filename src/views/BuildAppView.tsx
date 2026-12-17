@@ -10,6 +10,7 @@ import {
   Play,
   Save,
   ShieldAlert,
+  ShieldCheck,
   Smartphone,
   Trash2,
   Upload,
@@ -18,6 +19,12 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { GuideTooltip } from '../components/GuideTooltip.tsx';
 import { studioBridge } from '../services/studioBridge.ts';
+import {
+  ANDROID_PERMISSION_GROUPS,
+  DEFAULT_ANDROID_PERMISSIONS,
+  parseCustomAndroidPermissions,
+  resolveEffectiveAndroidPermissions,
+} from '../shared/androidPermissions.ts';
 import type {
   AndroidPlatformConfig,
   ApplePlatformConfig,
@@ -182,7 +189,18 @@ export function BuildAppView({
     ])
       .then(([cfgRes, presetList]) => {
         if (!cancelled) {
-          setConfig(cfgRes.config);
+          const loadedCfg =
+            platform === 'android'
+              ? {
+                  ...(cfgRes.config as AndroidPlatformConfig),
+                  permissions: Array.isArray((cfgRes.config as AndroidPlatformConfig).permissions)
+                    ? (cfgRes.config as AndroidPlatformConfig).permissions
+                    : [...DEFAULT_ANDROID_PERMISSIONS],
+                  customPermissions:
+                    (cfgRes.config as AndroidPlatformConfig).customPermissions ?? '',
+                }
+              : cfgRes.config;
+          setConfig(loadedCfg);
           setPresets(presetList);
           setSelectedPresetId('');
         }
@@ -833,6 +851,23 @@ export function BuildAppView({
                   {androidEnableFirebase &&
                     googleServicesStatus?.found &&
                     (googleServicesStatus.packageNames?.length ?? 0) > 0 &&
+                    googleServicesStatus.packageNames?.includes(
+                      (config as AndroidPlatformConfig).appId.trim()
+                    ) && (
+                      <div className="mt-1.5 rounded border border-emerald-300 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          Matches <span className="font-mono">google-services.json</span> client (
+                          <span className="font-mono">
+                            {(config as AndroidPlatformConfig).appId.trim()}
+                          </span>
+                          ).
+                        </span>
+                      </div>
+                    )}
+                  {androidEnableFirebase &&
+                    googleServicesStatus?.found &&
+                    (googleServicesStatus.packageNames?.length ?? 0) > 0 &&
                     !googleServicesStatus.packageNames?.includes(
                       (config as AndroidPlatformConfig).appId.trim()
                     ) && (
@@ -1039,7 +1074,7 @@ export function BuildAppView({
                         Enable Firebase / Push Notifications (google-services.json)
                       </span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Default OFF (standard Android build). When ON, Meri copies google-services.json to android/app/ and applies the com.google.gms.google-services Gradle plugin.
+                        Default OFF (standard Android build). When ON, Meri copies google-services.json to android/app/ and applies com.google.gms.google-services. Audio files (.wav/.mp3/.ogg) in public/sounds/, public/raw/, or public/ are automatically copied and normalized to res/raw/.
                       </span>
                     </span>
                   </label>
@@ -1209,6 +1244,12 @@ export function BuildAppView({
                     </div>
                   )}
                 </div>
+
+                {/* Android Permissions Selector */}
+                <AndroidPermissionsSection
+                  config={config as AndroidPlatformConfig}
+                  onChange={(next) => setConfig(next)}
+                />
               </>
             )}
 
@@ -1779,3 +1820,184 @@ function Field({ label, value, onChange, mono, type = 'text', placeholder, guide
     </div>
   );
 }
+
+function AndroidPermissionsSection({
+  config,
+  onChange,
+}: {
+  config: AndroidPlatformConfig;
+  onChange: (next: AndroidPlatformConfig) => void;
+}) {
+  const selectedPermissions = Array.isArray(config.permissions)
+    ? config.permissions
+    : [...DEFAULT_ANDROID_PERMISSIONS];
+  const customRaw = config.customPermissions ?? '';
+  const parsedCustom = parseCustomAndroidPermissions(customRaw);
+  const effectivePermissions = resolveEffectiveAndroidPermissions(selectedPermissions, customRaw);
+
+  function togglePermission(permName: string) {
+    const exists = selectedPermissions.includes(permName);
+    const nextList = exists
+      ? selectedPermissions.filter((p) => p !== permName)
+      : [...selectedPermissions, permName];
+    onChange({ ...config, permissions: nextList });
+  }
+
+  function toggleGroup(groupPermNames: string[]) {
+    const allSelected = groupPermNames.every((name) => selectedPermissions.includes(name));
+    if (allSelected) {
+      onChange({
+        ...config,
+        permissions: selectedPermissions.filter((p) => !groupPermNames.includes(p)),
+      });
+    } else {
+      const merged = new Set([...selectedPermissions, ...groupPermNames]);
+      onChange({
+        ...config,
+        permissions: Array.from(merged),
+      });
+    }
+  }
+
+  function handleResetDefault() {
+    onChange({
+      ...config,
+      permissions: [...DEFAULT_ANDROID_PERMISSIONS],
+      customPermissions: '',
+    });
+  }
+
+  const isNonDefault =
+    customRaw.trim().length > 0 ||
+    selectedPermissions.length !== DEFAULT_ANDROID_PERMISSIONS.length ||
+    !DEFAULT_ANDROID_PERMISSIONS.every((p) => selectedPermissions.includes(p));
+
+  return (
+    <div className="md:col-span-2 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+            Android Permissions Selector
+          </span>
+          <GuideTooltip textId="Pilih izin Android per aplikasi. Saat tahap Preparing Native Project sebelum gradlew.bat dijalankan, tag <uses-permission /> disuntikkan secara idempotent ke android/app/src/main/AndroidManifest.xml." />
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px]">
+          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+            {effectivePermissions.length} active
+          </span>
+          {isNonDefault && (
+            <button
+              type="button"
+              onClick={handleResetDefault}
+              className="text-cyan-700 dark:text-cyan-400 hover:underline font-medium"
+            >
+              Reset to Default
+            </button>
+          )}
+        </div>
+      </div>
+
+      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+        Select permissions injected into{' '}
+        <span className="font-mono text-slate-700 dark:text-slate-300">AndroidManifest.xml</span>{' '}
+        during <span className="font-mono">Preparing Native Project</span>. Only basic Internet
+        access is enabled by default.
+      </p>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        {ANDROID_PERMISSION_GROUPS.map((group) => {
+          const groupNames = group.permissions.map((p) => p.name);
+          const selectedCount = groupNames.filter((name) =>
+            selectedPermissions.includes(name)
+          ).length;
+          const allSelected = selectedCount === groupNames.length;
+          const someSelected = selectedCount > 0 && !allSelected;
+
+          return (
+            <div
+              key={group.id}
+              className={`rounded-md border p-3 space-y-2 transition-colors ${
+                selectedCount > 0
+                  ? 'border-cyan-500/40 bg-cyan-500/5 dark:bg-cyan-500/5'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40'
+              }`}
+            >
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someSelected;
+                  }}
+                  onChange={() => toggleGroup(groupNames)}
+                  className="mt-0.5 rounded border-slate-300 dark:border-slate-700"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2 text-xs font-medium text-slate-900 dark:text-slate-100">
+                    <span>{group.label}</span>
+                    {group.defaultSelected && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        Default
+                      </span>
+                    )}
+                  </span>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {group.description}
+                  </span>
+                </span>
+              </label>
+
+              <div className="pl-6 space-y-1">
+                {group.permissions.map((perm) => (
+                  <label
+                    key={perm.name}
+                    className="flex items-center gap-2 text-[11px] cursor-pointer text-slate-700 dark:text-slate-300"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedPermissions.includes(perm.name)}
+                      onChange={() => togglePermission(perm.name)}
+                      className="rounded border-slate-300 dark:border-slate-700"
+                    />
+                    <span className="font-mono break-all">{perm.name}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+            Custom Android Permissions (Optional)
+          </label>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Separate per line or comma
+          </span>
+        </div>
+        <textarea
+          rows={3}
+          value={customRaw}
+          onChange={(e) => onChange({ ...config, customPermissions: e.target.value })}
+          placeholder={'android.permission.VIBRATE\nandroid.permission.BLUETOOTH_CONNECT'}
+          className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono focus:border-cyan-500 focus:outline-none"
+        />
+        {parsedCustom.invalid.length > 0 && (
+          <div className="rounded border border-amber-300 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>
+              Ignored invalid permission format (expected{' '}
+              <span className="font-mono">android.permission.NAME</span>):{' '}
+              <span className="font-mono">{parsedCustom.invalid.join(', ')}</span>
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+

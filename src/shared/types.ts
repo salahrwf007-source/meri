@@ -85,6 +85,8 @@ export interface AndroidPlatformConfig {
   hasKeystore: boolean;
   enableFirebase?: boolean;
   googleServicesPath?: string;
+  permissions?: string[];
+  customPermissions?: string;
 }
 
 export interface GoogleServicesStatus {

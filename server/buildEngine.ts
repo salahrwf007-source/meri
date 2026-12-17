@@ -31,7 +31,7 @@ import {
 import {
   createBuildPlan,
   getDefaultPlatformConfig,
-  prepareAndroidFiles,
+  prepareAndroidFilesWithReport,
   prepareAppleFiles,
   prepareWindowsFiles,
 } from './platformAdapters.ts';
@@ -451,6 +451,185 @@ async function executeBuildPipeline(
     }
   };
 
+  const loggedInjectedPermissions = new Set<string>();
+  const loggedRemovedPermissions = new Set<string>();
+  const loggedNotificationSounds = new Set<string>();
+  let loggedManifestPermissionsSummary = false;
+  let loggedBackButtonStatus = false;
+  let loggedFirebaseNativeApplied = false;
+  let loggedVibrationStatus = false;
+
+  const runPrepareAndroid = (stageForLog: BuildStatus) => {
+    const report = prepareAndroidFilesWithReport(
+      project,
+      config as AndroidPlatformConfig,
+      workspacePathForAndroidRef.current
+    );
+    const newlyInjected = report.injectedPermissions.filter(
+      (perm) => !loggedInjectedPermissions.has(perm)
+    );
+    if (newlyInjected.length > 0) {
+      for (const perm of newlyInjected) {
+        loggedInjectedPermissions.add(perm);
+      }
+      loggedManifestPermissionsSummary = true;
+      appendLogLine(
+        record.logPath,
+        {
+          timestamp: new Date().toISOString(),
+          stream: 'system',
+          stage: stageForLog,
+          message: `[Permissions] Added ${newlyInjected.length} permission(s) to AndroidManifest.xml: ${newlyInjected.join(', ')}`,
+        },
+        secrets
+      );
+    } else if (
+      report.manifestExists &&
+      !loggedManifestPermissionsSummary &&
+      report.configuredPermissions.length > 0
+    ) {
+      loggedManifestPermissionsSummary = true;
+      appendLogLine(
+        record.logPath,
+        {
+          timestamp: new Date().toISOString(),
+          stream: 'system',
+          stage: stageForLog,
+          message: `[Permissions] Verified AndroidManifest.xml already contains selected permission(s): ${report.configuredPermissions.join(', ')}`,
+        },
+        secrets
+      );
+    }
+
+    const newlyRemoved = report.removedPermissions.filter(
+      (perm) => !loggedRemovedPermissions.has(perm)
+    );
+    if (newlyRemoved.length > 0) {
+      for (const perm of newlyRemoved) {
+        loggedRemovedPermissions.add(perm);
+      }
+      appendLogLine(
+        record.logPath,
+        {
+          timestamp: new Date().toISOString(),
+          stream: 'system',
+          stage: stageForLog,
+          message: `[Permissions] Removed unchecked permission(s) from AndroidManifest.xml: ${newlyRemoved.join(', ')}`,
+        },
+        secrets
+      );
+    }
+
+    if (report.firebaseApplied && !loggedFirebaseNativeApplied) {
+      loggedFirebaseNativeApplied = true;
+      appendLogLine(
+        record.logPath,
+        {
+          timestamp: new Date().toISOString(),
+          stream: 'system',
+          stage: stageForLog,
+          message: `[Firebase] Injected google-services.json into android/app/google-services.json and activated com.google.gms.google-services Gradle plugin.`,
+        },
+        secrets
+      );
+    }
+
+    const unloggedSounds = report.copiedNotificationSounds.filter(
+      (sound) => !loggedNotificationSounds.has(`${sound.sourceRelPath}->${sound.targetFileName}`)
+    );
+    if (unloggedSounds.length > 0) {
+      for (const sound of unloggedSounds) {
+        loggedNotificationSounds.add(`${sound.sourceRelPath}->${sound.targetFileName}`);
+      }
+      const formattedList = unloggedSounds
+        .map((s) => `${s.sourceRelPath} -> ${s.targetFileName}`)
+        .join(', ');
+      appendLogLine(
+        record.logPath,
+        {
+          timestamp: new Date().toISOString(),
+          stream: 'system',
+          stage: stageForLog,
+          message: `[Notification Sounds] Copied ${unloggedSounds.length} audio file(s) to android/app/src/main/res/raw/: ${formattedList}`,
+        },
+        secrets
+      );
+    }
+
+    if (report.backButtonHandlerStatus !== 'not-applicable') {
+      const activityName = report.mainActivityPath
+        ? path.basename(report.mainActivityPath)
+        : 'MainActivity';
+      if (report.backButtonHandlerStatus === 'injected') {
+        loggedBackButtonStatus = true;
+        appendLogLine(
+          record.logPath,
+          {
+            timestamp: new Date().toISOString(),
+            stream: 'system',
+            stage: stageForLog,
+            message: `[Back Button] Configured Android hardware back button handler in ${activityName} (closes open modals/menus, navigates WebView history, minimizes/exits on root).`,
+          },
+          secrets
+        );
+      } else if (!loggedBackButtonStatus && report.backButtonHandlerStatus === 'already-configured') {
+        loggedBackButtonStatus = true;
+        appendLogLine(
+          record.logPath,
+          {
+            timestamp: new Date().toISOString(),
+            stream: 'system',
+            stage: stageForLog,
+            message: `[Back Button] Verified Android hardware back button handler in ${activityName}.`,
+          },
+          secrets
+        );
+      } else if (!loggedBackButtonStatus && report.backButtonHandlerStatus === 'preserved-custom') {
+        loggedBackButtonStatus = true;
+        appendLogLine(
+          record.logPath,
+          {
+            timestamp: new Date().toISOString(),
+            stream: 'system',
+            stage: stageForLog,
+            message: `[Back Button] Preserved existing custom back-press handler in ${activityName}.`,
+          },
+          secrets
+        );
+      }
+    }
+
+    if (
+      report.vibrationDetected &&
+      (!loggedVibrationStatus || report.vibrationBridgeStatus === 'injected' || report.vibrationShimInjected)
+    ) {
+      if (
+        !loggedVibrationStatus ||
+        report.vibrationBridgeStatus === 'injected'
+      ) {
+        loggedVibrationStatus = true;
+        const activityName = report.mainActivityPath
+          ? path.basename(report.mainActivityPath)
+          : 'MainActivity';
+        const reasonSummary =
+          report.vibrationReasons.length > 0 ? report.vibrationReasons.join(', ') : 'vibration API';
+        appendLogLine(
+          record.logPath,
+          {
+            timestamp: new Date().toISOString(),
+            stream: 'system',
+            stage: stageForLog,
+            message: `[Vibration] Auto-detected ${reasonSummary}; enabled android.permission.VIBRATE and native Vibrator bridge in ${activityName} (${report.vibrationBridgeStatus}) automatically.`,
+          },
+          secrets
+        );
+      }
+    }
+
+    return report;
+  };
+  const workspacePathForAndroidRef = { current: '' };
+
   try {
     setStage('Preparing', 10, `Starting local build for "${project.name}" (${record.platform} · ${record.buildMode})`);
 
@@ -467,6 +646,7 @@ async function executeBuildPipeline(
       webDirName,
       settings
     );
+    workspacePathForAndroidRef.current = workspacePath;
     if (isIsolated) {
       appendLogLine(
         record.logPath,
@@ -625,7 +805,7 @@ async function executeBuildPipeline(
           (record.buildMode !== 'prebuilt-native' &&
             fs.existsSync(path.join(workspacePath, 'capacitor.config.ts')));
         if (capAlreadyPresent) {
-          prepareAndroidFiles(project, config as AndroidPlatformConfig, workspacePath);
+          runPrepareAndroid(cmd.stage);
           appendLogLine(
             record.logPath,
             {
@@ -644,7 +824,7 @@ async function executeBuildPipeline(
         const wrapperName = process.platform === 'win32' ? 'gradlew.bat' : 'gradlew';
         const androidDirPath = path.join(workspacePath, 'android');
         if (fs.existsSync(path.join(androidDirPath, wrapperName))) {
-          prepareAndroidFiles(project, config as AndroidPlatformConfig, workspacePath);
+          runPrepareAndroid(cmd.stage);
           appendLogLine(
             record.logPath,
             {
@@ -686,14 +866,14 @@ async function executeBuildPipeline(
             secrets
           );
         } else if (record.platform === 'android') {
-          const files = prepareAndroidFiles(project, config as AndroidPlatformConfig, workspacePath);
+          const report = runPrepareAndroid(cmd.stage);
           appendLogLine(
             record.logPath,
             {
               timestamp: new Date().toISOString(),
               stream: 'system',
               stage: cmd.stage,
-              message: `Prepared Capacitor & Gradle config: ${files.map((f) => path.basename(f)).join(', ')}`,
+              message: `Prepared Capacitor & Gradle config: ${report.files.map((f) => path.basename(f)).join(', ')}`,
             },
             secrets
           );
@@ -811,7 +991,7 @@ async function executeBuildPipeline(
       }
 
       if ((isCapInit || isCapAddAndroid) && record.platform === 'android') {
-        prepareAndroidFiles(project, config as AndroidPlatformConfig, workspacePath);
+        runPrepareAndroid(cmd.stage);
       }
     }
 
@@ -821,7 +1001,7 @@ async function executeBuildPipeline(
     if (record.platform === 'windows') {
       preparedFiles = prepareWindowsFiles(project, config as WindowsPlatformConfig, workspacePath);
     } else if (record.platform === 'android') {
-      preparedFiles = prepareAndroidFiles(project, config as AndroidPlatformConfig, workspacePath);
+      preparedFiles = runPrepareAndroid('Preparing Native Project').files;
     } else {
       preparedFiles = prepareAppleFiles(
         project,
